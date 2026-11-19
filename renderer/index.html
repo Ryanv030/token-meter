@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Meter</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="top">
+  <h1>Token Meter</h1>
+  <span id="status" class="status" role="status"></span>
+  <button id="refresh" class="btn" type="button">Refresh</button>
+</header>
+
+<main>
+  <div class="section-head">
+    <h2>Subscription limits</h2>
+    <p>Account-wide, straight from each provider: everything used on the subscription, on any device.</p>
+  </div>
+  <section id="cards" class="cards" aria-label="Limits"></section>
+
+  <div class="section-head">
+    <h2>Used on this Mac</h2>
+    <p>Exact token counts from the Claude Code and Codex logs here, and what they would cost at API list prices.</p>
+  </div>
+  <div class="filters" role="group" aria-label="What the charts below show">
+    <div class="seg" id="range" role="radiogroup" aria-label="Time range">
+      <button type="button" role="radio" data-v="24h">24 hours</button>
+      <button type="button" role="radio" data-v="7d">7 days</button>
+      <button type="button" role="radio" data-v="30d">30 days</button>
+    </div>
+    <div class="seg" id="measure" role="radiogroup" aria-label="What to chart">
+      <button type="button" role="radio" data-v="tokens">Tokens</button>
+      <button type="button" role="radio" data-v="cost">API cost</button>
+    </div>
+    <div class="seg" id="count" role="radiogroup" aria-label="Which tokens to count">
+      <button type="button" role="radio" data-v="all">All tokens</button>
+      <button type="button" role="radio" data-v="fresh">Without cache reads</button>
+    </div>
+  </div>
+
+  <section class="card">
+    <div class="card-head">
+      <h2 id="chart-title">Tokens used</h2>
+      <button id="as-table" class="link" type="button" aria-pressed="false">Show as table</button>
+    </div>
+    <div id="chart" class="chart"></div>
+    <div id="chart-table" class="table-wrap" hidden></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2 id="models-title">By model</h2></div>
+    <div id="models" class="table-wrap"></div>
+  </section>
+
+  <p class="foot"><span id="prices"></span> API cost is each request priced at the provider's pay-as-you-go list rate (cache reads, cache writes and large prompts at their own rates), assuming standard speed and no batch discount. It is what this use would cost without a subscription, not a bill.</p>
+  <p class="foot">Token counts and costs cover Claude Code and Codex on this Mac only. Limits cover the whole account. Chats in the Claude, ChatGPT and Grok apps, and use on other computers, count toward the limits but leave no token counts here to read. ChatGPT chat limits are not shown: OpenAI gives no way to read them.</p>
+</main>
+
+<div id="tip" class="tip" hidden></div>
+<script src="renderer.js"></script>
+</body>
+</html>

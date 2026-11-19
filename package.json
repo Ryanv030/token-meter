@@ -1,0 +1,23 @@
+{
+  "name": "token-meter",
+  "productName": "Token Meter",
+  "version": "0.1.0",
+  "description": "Live dashboard of subscription limits and token use for Claude, Codex and Grok.",
+  "main": "src/main.js",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test",
+    "build": "node scripts/build.mjs",
+    "update-prices": "node scripts/update-prices.mjs"
+  },
+  "devDependencies": {
+    "@electron/fuses": "^2.1.3",
+    "@electron/packager": "^20.3.0",
+    "electron": "^45.3.4"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

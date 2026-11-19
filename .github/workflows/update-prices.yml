@@ -1,0 +1,30 @@
+# Keeps the price list that ships with the app current. The running app also
+# refreshes its own copy daily; this is the fallback for a fresh install.
+name: Update price snapshot
+
+on:
+  schedule:
+    - cron: '17 6 * * 1' # Mondays, 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # No install step: the script and the tests use only Node itself.
+      - run: node scripts/update-prices.mjs --if-changed
+      - run: node --test
+      - name: Commit the new snapshot, if a price changed
+        run: |
+          if git diff --quiet -- src/prices-snapshot.json; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update price snapshot" src/prices-snapshot.json
+          git push

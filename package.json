@@ -2,7 +2,7 @@
   "name": "token-meter",
   "productName": "Token Meter",
   "version": "0.1.0",
-  "description": "Live dashboard of subscription limits and token use for Claude, Codex and Grok.",
+  "description": "Live dashboard of subscription limits and token use for Claude, Codex, Antigravity and Grok.",
   "main": "src/main.js",
   "license": "MIT",
   "private": true,

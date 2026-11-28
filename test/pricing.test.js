@@ -113,3 +113,22 @@ test('Claude logs give the hour-long share of cache writes, and fast mode is kep
   assert.equal(fast.rec.m, 'claude-test-5-5 (fast)');
   assert.equal(fast.rec.w1, 0);
 });
+
+test('cache savings computes the dollar difference between uncached input and cache read rates', () => {
+  const b = book();
+  // 1M cache reads on claude-test-5-5: input $4/M vs cache read $0.20/M => $3.80 saved
+  near(b.savings({ p: 'anthropic', m: 'claude-test-5-5', i: 0, cw: 0, cr: 1e6, o: 0 }), 3.8);
+  // Large prompt tier on gpt-test: input $20/M vs cache read $2/M => $18/M saved on 300k cached
+  near(b.savings({ p: 'openai', m: 'gpt-test', i: 1e5, cw: 0, cr: 3e5, o: 0 }), 3e5 * (0.00002 - 0.000002));
+  assert.equal(b.savings({ p: 'anthropic', m: 'unknown', i: 0, cw: 0, cr: 1e6, o: 0 }), 0);
+
+  const store = new UsageStore();
+  store.setPricer(
+    (rec) => b.cost(rec),
+    (rec) => b.savings(rec),
+  );
+  store.put('s1', { p: 'anthropic', m: 'claude-test-5-5', t: 0, i: 0, cw: 0, cr: 1e6, o: 10 });
+  const saved = store.savingsRows();
+  assert.equal(saved.length, 1);
+  near(saved[0][3], 3.8);
+});

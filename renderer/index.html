@@ -9,54 +9,89 @@
 </head>
 <body>
 <header class="top">
-  <h1>Token Meter</h1>
-  <span id="status" class="status" role="status"></span>
-  <button id="refresh" class="btn" type="button">Refresh</button>
-</header>
+  <nav class="crumbs" aria-label="Scope">
+    <span class="brand">Token Meter</span>
+    <span class="sep" aria-hidden="true">/</span>
+    <div class="select-wrap">
+      <select id="provider-filter" class="nav-select" aria-label="Provider filter">
+        <option value="all">All providers</option>
+        <option value="anthropic">Claude</option>
+        <option value="openai">Codex</option>
+        <option value="antigravity">Antigravity</option>
+        <option value="grok">Grok</option>
+      </select>
+    </div>
+    <span id="status" class="status" role="status"></span>
+  </nav>
 
-<main>
-  <div class="section-head">
-    <h2>Subscription limits</h2>
-    <p>Account-wide, straight from each provider: everything used on the subscription, on any device.</p>
-  </div>
-  <section id="cards" class="cards" aria-label="Limits"></section>
-
-  <div class="section-head">
-    <h2>Used on this Mac</h2>
-    <p>Exact token counts from the Claude Code and Codex logs here, and what they would cost at API list prices.</p>
-  </div>
-  <div class="filters" role="group" aria-label="What the charts below show">
+  <div class="controls">
     <div class="seg" id="range" role="radiogroup" aria-label="Time range">
-      <button type="button" role="radio" data-v="24h">24 hours</button>
+      <button type="button" role="radio" data-v="24h">Past 24h</button>
       <button type="button" role="radio" data-v="7d">7 days</button>
       <button type="button" role="radio" data-v="30d">30 days</button>
     </div>
-    <div class="seg" id="measure" role="radiogroup" aria-label="What to chart">
+    <div class="seg" id="view" role="radiogroup" aria-label="Dashboard view">
+      <button type="button" role="radio" data-v="cost">Cost</button>
       <button type="button" role="radio" data-v="tokens">Tokens</button>
-      <button type="button" role="radio" data-v="cost">API cost</button>
+      <button type="button" role="radio" data-v="limits">Limits</button>
     </div>
-    <div class="seg" id="count" role="radiogroup" aria-label="Which tokens to count">
-      <button type="button" role="radio" data-v="all">All tokens</button>
-      <button type="button" role="radio" data-v="fresh">Without cache reads</button>
-    </div>
+    <button id="refresh" class="icon-btn" type="button" title="Refresh now" aria-label="Refresh now">
+      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.62"/>
+        <path d="M13.5 2.75v2.75h-2.75"/>
+      </svg>
+    </button>
   </div>
+</header>
 
-  <section class="card">
-    <div class="card-head">
-      <h2 id="chart-title">Tokens used</h2>
-      <button id="as-table" class="link" type="button" aria-pressed="false">Show as table</button>
+<main>
+  <section id="view-limits" class="limits-view" aria-label="Subscription limits"></section>
+
+  <section id="view-usage" class="usage-view" hidden>
+    <div class="hero">
+      <div class="hero-left">
+        <div class="hero-head">
+          <div id="hero-total" class="hero-total">–</div>
+          <div class="hero-meta-row">
+            <span id="hero-sub" class="hero-sub"></span>
+            <button id="cache-toggle" class="chip-toggle" type="button" aria-pressed="false" hidden>Without cache reads</button>
+          </div>
+        </div>
+        <div id="provider-list" class="prov-list"></div>
+      </div>
+
+      <div class="hero-chart">
+        <div id="chart-title" class="chart-title">Hourly processed tokens</div>
+        <div id="chart" class="chart"></div>
+      </div>
     </div>
-    <div id="chart" class="chart"></div>
-    <div id="chart-table" class="table-wrap" hidden></div>
+
+    <section class="block" aria-label="Totals">
+      <h2 class="block-title">Totals</h2>
+      <div id="totals" class="totals-grid"></div>
+    </section>
+
+    <section class="block" aria-label="Tokens by type">
+      <h2 class="block-title">Tokens by type</h2>
+      <div id="type-bar" class="type-bar-wrap"></div>
+    </section>
+
+    <section class="block" aria-label="Breakdown">
+      <div class="block-head">
+        <h2 class="block-title">Breakdown</h2>
+        <div class="seg small" id="breakdown-mode" role="radiogroup" aria-label="Breakdown grouping">
+          <button type="button" role="radio" data-v="model">Model</button>
+          <button type="button" role="radio" data-v="time">Hour</button>
+        </div>
+      </div>
+      <div id="breakdown" class="table-wrap"></div>
+    </section>
   </section>
 
-  <section class="card">
-    <div class="card-head"><h2 id="models-title">By model</h2></div>
-    <div id="models" class="table-wrap"></div>
-  </section>
-
-  <p class="foot"><span id="prices"></span> API cost is each request priced at the provider's pay-as-you-go list rate (cache reads, cache writes and large prompts at their own rates), assuming standard speed and no batch discount. It is what this use would cost without a subscription, not a bill.</p>
-  <p class="foot">Token counts and costs cover Claude Code and Codex on this Mac only. Limits cover the whole account. Chats in the Claude, ChatGPT and Grok apps, and use on other computers, count toward the limits but leave no token counts here to read. ChatGPT chat limits are not shown: OpenAI gives no way to read them.</p>
+  <footer class="foot">
+    <p><span id="prices"></span> API cost uses each provider's pay-as-you-go list rate (cache reads, cache writes and large prompts at their own rates), assuming standard speed and no batch discount.</p>
+    <p>Token counts cover Claude Code, Codex, Antigravity and Grok CLI on this Mac. Subscription limits cover your whole account across devices.</p>
+  </footer>
 </main>
 
 <div id="tip" class="tip" hidden></div>

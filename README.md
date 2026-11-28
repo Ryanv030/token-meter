@@ -45,12 +45,13 @@ To do it by hand instead, see [Install](#install) and
 ## What it is
 
 A macOS menu bar app and dashboard for AI coding subscriptions. It answers
-three questions for Claude (Anthropic), Codex (OpenAI) and Grok (xAI):
+three questions for Claude (Anthropic), Codex (OpenAI), Antigravity (Google)
+and Grok (xAI):
 
 1. **How much of my subscription limit is used?** Account-wide, as reported by
    each provider.
-2. **How many tokens did I use on this Mac?** Exact counts from the Claude Code
-   and Codex logs, per hour, per day and per model.
+2. **How many tokens did I use on this Mac?** Exact counts from the Claude Code,
+   Codex, Antigravity and Grok CLI logs, per hour, per day and per model.
 3. **What would that have cost on the API?** Every request priced at the
    provider's pay-as-you-go list rate.
 
@@ -58,8 +59,8 @@ It is not an official tool of any of these companies.
 
 ## Install
 
-Needs macOS, Node 22 or newer, and whichever of Claude Code and the Codex CLI
-you use, signed in as usual.
+Needs macOS, Node 22 or newer, and whichever of Claude Code, the Codex CLI and
+Antigravity you use, signed in as usual.
 
     npm install
     npm run build      build Token Meter.app and install it in ~/Applications
@@ -68,7 +69,7 @@ you use, signed in as usual.
 
 Claude limits need one more step: see "Claude limits" below.
 
-The menu bar shows the fullest limit of each service (`C 28%  O 3%  G –`).
+The menu bar shows the fullest limit of each service (`C 28%  O 3%  A 15%  G –`).
 Closing the window leaves the app in the menu bar. A notification appears when
 a limit passes 80% and again at 95%.
 
@@ -78,11 +79,13 @@ a limit passes 80% and again at 95%.
 |---|---|---|---|
 | Claude limits | Claude Code hands its status line the account's limit numbers; a small hook saves them. | Whole account, every device and app. | The provider's own figure. Only refreshes while a Claude Code session is active. |
 | Codex limits | Asked from the Codex CLI (`codex app-server`, `account/rateLimits/read`) every 5 minutes. | Whole account. | The provider's own figure. |
+| Antigravity limits | Asked from the local Antigravity daemon (`~/.gemini/antigravity/daemon/*.json`) every 5 minutes. | Whole account. | The provider's own figure. Only refreshes while Antigravity is running. |
 | Grok limits | The app's own sign-in, then the usage service xAI's Grok CLI uses. | Whole account. | The provider's own figure, as a percentage of credits. That service is not a published API and may change or stop working. |
 | Claude tokens | Claude Code transcripts in `~/.claude/projects`. | Claude Code on this Mac. | Exact per request, as billed-token counts returned by the API. Each reply is counted once even when logged several times. |
 | Codex tokens | Session logs in `~/.codex/sessions`. | Codex on this Mac. | Exact per request. |
+| Antigravity tokens | Session transcripts (`transcript.jsonl`) in `~/.gemini/antigravity*/brain` and T3 Code's Antigravity ACP folder. | Antigravity on this Mac. | Exact per model call (`input_tokens`, `cache_read_tokens`, `output_tokens`). |
 | Codex account total | `account/usage/read` from the Codex CLI. | Whole account, per UTC day. | A total only: no model, no cache split, so no cost. Shown beside the local figure so you can see how much happened elsewhere. |
-| Grok tokens | None. | | Grok exposes no token counts. |
+| Grok tokens | Session usage files (`usage.json`) in `~/.grok/sessions`. | Grok CLI on this Mac. | Exact per turn, per model. |
 
 What it cannot see: token counts for the Claude, ChatGPT and Grok chat apps, or
 for Claude Code on another computer. None of the three subscriptions offers a
@@ -157,7 +160,8 @@ limit windows. Pricing needs one line: the provider's prefix in the price list
 
 ## Testing aids
 
-`TOKEN_METER_DATA_DIR`, `TOKEN_METER_CLAUDE_DIR` and `TOKEN_METER_CODEX_DIR`
-point the app at other folders. `TOKEN_METER_NO_PRICE_UPDATES=1` stops the
+`TOKEN_METER_DATA_DIR`, `TOKEN_METER_CLAUDE_DIR`, `TOKEN_METER_CODEX_DIR`,
+`TOKEN_METER_GROK_DIR`, `TOKEN_METER_ANTIGRAVITY_DIR` and
+`TOKEN_METER_ANTIGRAVITY_DAEMON_DIR` point the app at other folders. `TOKEN_METER_NO_PRICE_UPDATES=1` stops the
 price download. When run from source, `TOKEN_METER_SHOT=/path/out.png` saves a
 picture of the window and quits (see `src/debug.js`).

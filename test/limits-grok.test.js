@@ -6,7 +6,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { mergeWindows, dueAlerts } = require('../src/limits');
-const { createGrok, parseBilling, toMs } = require('../src/sources/grok');
+const { createGrok, parseBilling, parseUsageFile, normalizeModelName, toMs } = require('../src/sources/grok');
+const { Scanner } = require('../src/scanner');
+const { UsageStore } = require('../src/usage-store');
 
 const win = (usedPercent, resetsAt = 2000, key = 'five_hour') => ({ key, label: '5-hour', usedPercent, resetsAt, windowMins: 300 });
 
@@ -108,4 +110,90 @@ test('Grok sign-in refuses a token address that is not xAI', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'token-meter-grok-'));
   const fetchImpl = async () => ({ status: 200, ok: true, json: async () => ({ token_endpoint: 'https://evil.example/token' }) });
   await assert.rejects(createGrok({ dir, fetchImpl }).login(() => {}), /not an xAI address/);
+});
+
+test('Grok billing handles proto3 omitted zero usage, root productUsage, snake_case tier, and /v1/billing fallback', async () => {
+  // Zero usage at start of period: proto3 omits creditUsagePercent
+  const zero = parseBilling({
+    subscription_tier: 'SUBSCRIPTION_TIER_SUPERGROK',
+    config: {
+      currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', start: '2026-11-23T00:00:00Z', end: '2026-11-30T00:00:00Z' },
+      isUnifiedBillingUser: false,
+    },
+  });
+  assert.equal(zero.plan, 'SuperGrok');
+  assert.equal(zero.windows[0].usedPercent, 0);
+  assert.equal(zero.windows[0].label, 'Weekly');
+
+  // Root-level productUsage with `percentage`
+  const rootProd = parseBilling({
+    config: { currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', start: '2026-11-23T00:00:00Z', end: '2026-11-30T00:00:00Z' } },
+    productUsage: [{ product: 'grokbuild', percentage: 14.5 }, { product: 'api', percentage: 2.5 }],
+  });
+  assert.equal(rootProd.windows[0].usedPercent, 17);
+  assert.deepEqual(rootProd.products, [{ name: 'Grok Build', usedPercent: 14.5 }, { name: 'API', usedPercent: 2.5 }]);
+
+  // Monthly limit with omitted zero `used` and history entry
+  const hist = parseBilling({
+    config: { monthlyLimit: { val: 1000 }, history: [{ includedUsed: { val: 200 } }] },
+  });
+  assert.equal(hist.windows[0].usedPercent, 20);
+
+  // Fallback from ?format=credits to /v1/billing when ?format=credits lacks usage numbers
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'token-meter-grok-fb-'));
+  fs.writeFileSync(path.join(dir, 'grok-auth.json'), JSON.stringify({ access_token: 'tok', expires_at: Date.now() + 1e9 }));
+  const seenUrls = [];
+  const fetchImpl = async (url) => {
+    seenUrls.push(url);
+    if (url.includes('format=credits')) return { status: 200, ok: true, json: async () => ({ config: {} }) };
+    if (url.endsWith('/v1/billing')) return { status: 200, ok: true, json: async () => ({ config: { used: { val: 100 }, monthlyLimit: { val: 500 } } }) };
+    if (url.endsWith('/v1/settings')) return { status: 200, ok: true, json: async () => ({ settings: { subscription_tier_display: 'SuperGrok' } }) };
+    return { status: 404, ok: false, json: async () => ({}) };
+  };
+  const usage = await createGrok({ dir, fetchImpl }).fetchUsage();
+  assert.equal(usage.windows[0].usedPercent, 20);
+  assert.equal(usage.plan, 'SuperGrok');
+  assert.ok(seenUrls.some((u) => u.endsWith('/v1/billing')));
+});
+
+test('Grok CLI session usage.json files are parsed and scanned into UsageStore', async () => {
+  assert.equal(normalizeModelName('grok-4.7-build'), 'grok-4.7');
+  assert.equal(normalizeModelName('grok-build-0.1'), 'grok-build-0.1');
+
+  const raw = JSON.stringify({
+    sessionId: 'sess-1',
+    updatedAt: '2026-11-25T20:46:12Z',
+    turns: [
+      {
+        turnNumber: 1,
+        endedAt: '2026-11-25T20:46:12Z',
+        modelUsage: {
+          'grok-4.7-build': { inputTokens: 79444, outputTokens: 2218, cachedReadTokens: 27520, cacheCreationTokens: 0 },
+        },
+      },
+    ],
+  });
+  const parsed = parseUsageFile(raw);
+  assert.equal(parsed.sessionId, 'sess-1');
+  assert.deepEqual(parsed.records[0], {
+    id: 'x:sess-1:1:grok-4.7',
+    rec: { p: 'grok', m: 'grok-4.7', t: Date.parse('2026-11-25T20:46:12Z'), i: 51924, cw: 0, w1: 0, cr: 27520, o: 2218 },
+  });
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'token-meter-grok-scan-'));
+  const sessDir = path.join(dir, 'proj', 'sess-1');
+  fs.mkdirSync(sessDir, { recursive: true });
+  const file = path.join(sessDir, 'usage.json');
+  fs.writeFileSync(file, raw);
+  const scanner = new Scanner({
+    store: new UsageStore(),
+    claudeDir: path.join(dir, 'none-c'),
+    codexDir: path.join(dir, 'none-o'),
+    grokDir: dir,
+    now: () => Date.parse('2026-11-28T18:00:00Z'),
+  });
+  assert.equal(await scanner.scan(), true);
+  assert.equal(scanner.store.records.size, 1);
+  assert.equal(scanner.store.rows()[0][0], 'grok');
+  assert.equal(scanner.store.rows()[0][1], 'grok-4.7');
 });

@@ -14,7 +14,7 @@ const MAX_PER_TOKEN = 0.01; // $10,000 per million tokens: anything above is bad
 const MIN_MODELS = 20;
 
 // Our provider ids -> the prefix the price list uses.
-const PREFIX = { anthropic: 'anthropic', openai: 'openai', grok: 'x-ai' };
+const PREFIX = { anthropic: 'anthropic', openai: 'openai', antigravity: 'google', grok: 'x-ai' };
 
 const rate = (v) => {
   if (v == null || v === '') return null;
@@ -85,7 +85,13 @@ class PriceBook {
 
   /** The price row for a provider's model, or null if the list has no such model. Never a near match. */
   lookup(provider, model) {
-    const key = `${PREFIX[provider] || provider}/${normalizeModel(model)}`;
+    const norm = normalizeModel(model);
+    let prefix = PREFIX[provider] || provider;
+    if (provider === 'antigravity') {
+      if (norm.startsWith('claude-')) prefix = 'anthropic';
+      else if (/^(gpt-|o[134](-|$))/.test(norm)) prefix = 'openai';
+    }
+    const key = `${prefix}/${norm}`;
     let hit = this.found.get(key);
     if (hit === undefined) {
       hit = Object.prototype.hasOwnProperty.call(this.table.models, key) ? this.table.models[key] : null;
@@ -111,6 +117,18 @@ class PriceBook {
     const read = pick('cr') ?? r.in;
     const w1 = Math.min(rec.w1 || 0, rec.cw);
     return rec.i * r.in + (rec.cw - w1) * write + w1 * longWrite + rec.cr * read + rec.o * r.out;
+  }
+
+  /** Dollars saved by prompt cache reads versus paying fresh input list rates, or 0 if unpriced. */
+  savings(rec) {
+    if (!rec.cr) return 0;
+    const entry = this.lookup(rec.p, rec.m);
+    if (!entry) return 0;
+    let r = entry;
+    const prompt = rec.i + rec.cw + rec.cr;
+    for (const tier of entry.tiers || []) if (prompt >= tier.min) r = tier;
+    const read = r.cr ?? entry.cr ?? r.in;
+    return Math.max(0, rec.cr * (r.in - read));
   }
 }
 

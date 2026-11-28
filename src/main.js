@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, Tray, Menu, Notification, ipcMain, nativeImage, session, shell } = require('electron');
+const { app, BrowserWindow, Tray, Menu, Notification, ipcMain, nativeImage, nativeTheme, session, shell } = require('electron');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -9,6 +9,7 @@ const { UsageStore } = require('./usage-store');
 const { Scanner, DAY } = require('./scanner');
 const claude = require('./sources/claude');
 const codex = require('./sources/codex');
+const antigravity = require('./sources/antigravity');
 const { createGrok } = require('./sources/grok');
 const { mergeWindows, hasReset, dueAlerts } = require('./limits');
 const pricing = require('./pricing');
@@ -39,12 +40,21 @@ const pageUrl = pathToFileURL(pageFile).href;
 // The folders Claude Code and Codex keep their logs in; both honour these variables.
 const claudeHome = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+const grokHome = process.env.GROK_HOME || path.join(os.homedir(), '.grok');
+const antigravityDirs = process.env.TOKEN_METER_ANTIGRAVITY_DIR
+  ? process.env.TOKEN_METER_ANTIGRAVITY_DIR.split(path.delimiter).filter(Boolean)
+  : antigravity.defaultDirs();
+const antigravityDaemonDirs = process.env.TOKEN_METER_ANTIGRAVITY_DAEMON_DIR
+  ? process.env.TOKEN_METER_ANTIGRAVITY_DAEMON_DIR.split(path.delimiter).filter(Boolean)
+  : undefined;
 
 const store = new UsageStore();
 const scanner = new Scanner({
   store,
   claudeDir: process.env.TOKEN_METER_CLAUDE_DIR || path.join(claudeHome, 'projects'),
   codexDir: process.env.TOKEN_METER_CODEX_DIR || path.join(codexHome, 'sessions'),
+  grokDir: process.env.TOKEN_METER_GROK_DIR || path.join(grokHome, 'sessions'),
+  antigravityDirs,
   cacheFile: path.join(dataDir, 'scan-cache.json'),
 });
 const grok = createGrok({ dir: dataDir });
@@ -61,6 +71,7 @@ let priceBook = new pricing.PriceBook(null);
 const providers = {
   anthropic: { name: 'Claude', plan: null, windows: [], asOf: null, error: null },
   openai: { name: 'Codex', plan: null, windows: [], asOf: null, error: null, resetCredits: null, daily: [] },
+  antigravity: { name: 'Antigravity', plan: null, windows: [], asOf: null, error: null },
   grok: { name: 'Grok', plan: null, windows: [], asOf: null, error: null, products: [], signedIn: false, signIn: null },
 };
 
@@ -68,7 +79,7 @@ const providers = {
 
 function snapshot() {
   const prices = { source: priceBook.table.source, fetchedAt: priceBook.table.fetchedAt };
-  return { at: Date.now(), scanning, providers, rows: store.rows(), days: scanner.days, prices };
+  return { at: Date.now(), scanning, providers, rows: store.rows(), savings: store.savingsRows(), days: scanner.days, prices };
 }
 
 function push() {
@@ -102,7 +113,10 @@ function loadPrices() {
 
 function usePrices(table) {
   priceBook = new pricing.PriceBook(table);
-  store.setPricer((rec) => priceBook.cost(rec));
+  store.setPricer(
+    (rec) => priceBook.cost(rec),
+    (rec) => priceBook.savings(rec),
+  );
 }
 
 /** Fetches the public price list when ours is over a day old. A failure keeps the prices we have. */
@@ -222,7 +236,27 @@ async function grokSignIn() {
   }
 }
 
-const refreshAll = () => Promise.allSettled([scanLogs(), readCodexAccount(), readGrok(), readClaudePlan(), refreshPrices(), Promise.resolve(readClaudeLimits())]);
+async function readAntigravityAccount() {
+  try {
+    const acct = await antigravity.readAccount({ daemonDirs: antigravityDaemonDirs });
+    if (!acct) {
+      if (!providers.antigravity.windows.length) providers.antigravity.error = null;
+    } else {
+      Object.assign(providers.antigravity, {
+        plan: acct.plan || providers.antigravity.plan,
+        windows: acct.windows.length ? acct.windows : providers.antigravity.windows,
+        asOf: Date.now(),
+        error: null,
+      });
+    }
+  } catch (err) {
+    providers.antigravity.error = err.message;
+  }
+  push();
+}
+
+const refreshAll = () =>
+  Promise.allSettled([scanLogs(), readCodexAccount(), readAntigravityAccount(), readGrok(), readClaudePlan(), refreshPrices(), Promise.resolve(readClaudeLimits())]);
 
 // ---------------------------------------------------------------- alerts and menu bar
 
@@ -264,7 +298,7 @@ function updateTray() {
     const h = headline(p);
     return `${letter} ${h == null ? '–' : `${Math.floor(h)}%`}`;
   };
-  tray.setTitle(`${part('C', providers.anthropic)}  ${part('O', providers.openai)}  ${part('G', providers.grok)}`);
+  tray.setTitle(`${part('C', providers.anthropic)}  ${part('O', providers.openai)}  ${part('A', providers.antigravity)}  ${part('G', providers.grok)}`);
   const lines = [];
   for (const p of Object.values(providers)) {
     if (!p.windows.length) lines.push({ label: `${p.name}: no limit numbers yet`, enabled: false });
@@ -301,7 +335,7 @@ function createWindow() {
     minWidth: 720,
     minHeight: 520,
     title: 'Token Meter',
-    backgroundColor: '#0d0d0d',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#111110' : '#faf9f7',
     show: false,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
@@ -370,12 +404,13 @@ app.whenReady().then(async () => {
   scanner.loadCache();
   createWindow();
   tray = new Tray(nativeImage.createEmpty());
-  tray.setToolTip('Token Meter: share of each limit used (Claude, Codex, Grok)');
+  tray.setToolTip('Token Meter: share of each limit used (Claude, Codex, Antigravity, Grok)');
   updateTray();
 
   readClaudeLimits();
   setInterval(readClaudeLimits, CLAUDE_LIMITS_MS);
   readCodexAccount();
+  readAntigravityAccount();
   readGrok();
   readClaudePlan();
   setInterval(readClaudePlan, PLAN_MS);
@@ -383,6 +418,7 @@ app.whenReady().then(async () => {
   setInterval(refreshPrices, PRICE_CHECK_MS);
   setInterval(() => {
     readCodexAccount();
+    readAntigravityAccount();
     readGrok();
   }, ACCOUNT_MS);
   await scanLogs(true);

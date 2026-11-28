@@ -75,12 +75,30 @@ function makeIcns() {
 const icon = makeIcns();
 if (!icon) console.warn('Could not make the app icon; using the default one.');
 
+// Use the already-cached Electron zip when present so local builds work offline.
+function findCachedElectronZipDir() {
+  try {
+    const version = fs.readFileSync(path.join(root, 'node_modules', 'electron', 'dist', 'version'), 'utf8').trim();
+    const target = `electron-v${version}-darwin-${process.arch}.zip`;
+    const cacheRoot = path.join(os.homedir(), 'Library', 'Caches', 'electron');
+    for (const entry of fs.readdirSync(cacheRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const dir = path.join(cacheRoot, entry.name);
+      if (fs.existsSync(path.join(dir, target))) return dir;
+    }
+  } catch {
+    /* fall back to downloading */
+  }
+  return undefined;
+}
+
 const [appDir] = await packager({
   dir: root,
   out,
   name: NAME,
   platform: 'darwin',
   arch: process.arch,
+  electronZipDir: findCachedElectronZipDir(),
   appBundleId: 'local.tokenmeter.app',
   appCategoryType: 'public.app-category.developer-tools',
   icon: icon || undefined,

@@ -15,6 +15,7 @@ class UsageStore {
     this.buckets = new Map();
     this.version = 0;
     this.pricer = () => null;
+    this.savingsPricer = () => 0;
   }
 
   static key(rec) {
@@ -24,25 +25,29 @@ class UsageStore {
   _apply(rec, sign) {
     const k = UsageStore.key(rec);
     let b = this.buckets.get(k);
-    if (!b) this.buckets.set(k, (b = [0, 0, 0, 0, 0, 0]));
+    if (!b) this.buckets.set(k, (b = [0, 0, 0, 0, 0, 0, 0]));
     b[0] += sign * rec.i;
     b[1] += sign * rec.cw;
     b[2] += sign * rec.cr;
     b[3] += sign * rec.o;
     if (rec.c == null) b[5] += sign * (rec.i + rec.cw + rec.cr + rec.o);
     else b[4] += sign * rec.c;
+    b[6] += sign * (rec.s || 0);
     if (sign < 0 && !b[0] && !b[1] && !b[2] && !b[3]) this.buckets.delete(k);
   }
 
   /**
    * Sets how a record is priced: fn(rec) -> dollars, or null when the model
-   * has no known price. Every record is priced again, since prices change.
+   * has no known price. Optional savingsFn(rec) -> dollars saved by cache reads.
+   * Every record is priced again, since prices change.
    */
-  setPricer(fn) {
+  setPricer(fn, savingsFn = () => 0) {
     this.pricer = fn;
+    this.savingsPricer = savingsFn;
     this.buckets.clear();
     for (const rec of this.records.values()) {
       rec.c = fn(rec);
+      rec.s = savingsFn(rec) || 0;
       this._apply(rec, 1);
     }
     this.version++;
@@ -62,6 +67,7 @@ class UsageStore {
     }
     rec.w1 = rec.w1 || 0;
     rec.c = this.pricer(rec);
+    rec.s = this.savingsPricer(rec) || 0;
     this.records.set(id, rec);
     this._apply(rec, 1);
     this.version++;
@@ -96,6 +102,17 @@ class UsageStore {
       const [p, m, h] = k.split('|');
       // Adding and removing dollar amounts can leave a hair of rounding error behind.
       out.push([p, m, Number(h), b[0], b[1], b[2], b[3], Math.max(0, b[4]), Math.max(0, b[5])]);
+    }
+    return out;
+  }
+
+  /** Rows of [provider, model, hourMs, savedDollars] for buckets with cache read savings. */
+  savingsRows() {
+    const out = [];
+    for (const [k, b] of this.buckets) {
+      if (b[6] <= 0) continue;
+      const [p, m, h] = k.split('|');
+      out.push([p, m, Number(h), Math.max(0, b[6])]);
     }
     return out;
   }

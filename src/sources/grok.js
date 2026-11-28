@@ -15,10 +15,14 @@ const ISSUER = 'https://auth.x.ai';
 const CLIENT_ID = 'b1a00492-073a-47ea-816f-4c329264a828'; // the public id of xAI's Grok CLI
 const SCOPE = 'openid profile email offline_access grok-cli:access api:access';
 const USAGE_URL = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits';
+const FALLBACK_USAGE_URL = 'https://cli-chat-proxy.grok.com/v1/billing';
 const SETTINGS_URL = 'https://cli-chat-proxy.grok.com/v1/settings';
+const CLIENT_VERSION = '1.0.92';
 const PLAN_TTL_MS = 6 * 3600 * 1000;
 const DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
 const REFRESH_EARLY_MS = 10 * 60 * 1000;
+
+const num = (v) => (Number.isFinite(v) && v > 0 ? v : 0);
 
 class GrokError extends Error {
   constructor(message, { needsLogin = false } = {}) {
@@ -68,32 +72,107 @@ const cents = (v) => {
   return Number.isFinite(n) ? n : null;
 };
 
-const PRODUCTS = { Api: 'API', GrokBuild: 'Grok Build', GrokChat: 'Chat', GrokImagine: 'Imagine', GrokAppBuilder: 'App Builder' };
+const PRODUCTS = {
+  api: 'API',
+  grokbuild: 'Grok Build',
+  grokchat: 'Chat',
+  grokimagine: 'Imagine',
+  grokappbuilder: 'App Builder',
+};
+
+const TIER_NAMES = {
+  supergrok: 'SuperGrok',
+  supergrokheavy: 'SuperGrok Heavy',
+  heavy: 'SuperGrok Heavy',
+  pro: 'Pro',
+  free: 'Free',
+};
+
+function formatPlan(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const stripped = trimmed.replace(/^SUBSCRIPTION_TIER_/i, '');
+  const key = stripped.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (TIER_NAMES[key]) return TIER_NAMES[key];
+  if (trimmed === stripped) return trimmed;
+  return stripped
+    .toLowerCase()
+    .split('_')
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+function pctNum(v) {
+  if (v == null || v === '') return NaN;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : NaN;
+}
 
 /** The usage reply -> { plan, windows, products }. Throws if it holds no usage number. */
 function parseBilling(body) {
-  const cfg = (body && body.config) || {};
-  let used = Number(cfg.creditUsagePercent);
-  if (!Number.isFinite(used)) {
-    const spent = cents(cfg.used);
-    const limit = cents(cfg.monthlyLimit);
-    used = spent != null && limit ? (spent / limit) * 100 : NaN;
+  const cfg = (body && (body.config || body.billingConfig || body.billing_config)) || {};
+  const rawProducts = Array.isArray(cfg.productUsage)
+    ? cfg.productUsage
+    : Array.isArray(cfg.product_usage)
+      ? cfg.product_usage
+      : Array.isArray(body && body.productUsage)
+        ? body.productUsage
+        : Array.isArray(body && body.product_usage)
+          ? body.product_usage
+          : [];
+  const products = [];
+  for (const p of rawProducts) {
+    const pct = pctNum(p && (p.usagePercent ?? p.percentage ?? p.usage_percent));
+    if (!p || typeof p.product !== 'string' || !Number.isFinite(pct)) continue;
+    const key = p.product.toLowerCase().replace(/[^a-z0-9]/g, '');
+    products.push({ name: PRODUCTS[key] || p.product, usedPercent: Math.max(0, Math.min(100, pct)) });
   }
+
+  const period = cfg.currentPeriod || cfg.current_period || {};
+  const start = toMs(period.start) ?? toMs(cfg.billingPeriodStart) ?? toMs(cfg.billing_period_start);
+  const end = toMs(period.end) ?? toMs(cfg.billingPeriodEnd) ?? toMs(cfg.billing_period_end);
+
+  let used = pctNum(cfg.creditUsagePercent ?? cfg.credit_usage_percent ?? (body && (body.creditUsagePercent ?? body.credit_usage_percent)));
+  if (!Number.isFinite(used)) {
+    const limit = cents(cfg.monthlyLimit ?? cfg.monthly_limit);
+    let spent = cents(cfg.used);
+    if (spent == null && Array.isArray(cfg.history) && cfg.history.length) {
+      const latest = cfg.history[cfg.history.length - 1];
+      spent = cents(latest && (latest.includedUsed ?? latest.included_used ?? latest.totalUsed ?? latest.total_used));
+    }
+    if (limit && limit > 0) used = ((spent ?? 0) / limit) * 100;
+  }
+  if (!Number.isFinite(used) && products.length) {
+    used = products.reduce((sum, p) => sum + p.usedPercent, 0);
+  }
+  // Proto3 JSON omits zero-valued numeric fields (e.g. creditUsagePercent: 0 at the start of a period).
+  const hasBillingShape = Boolean(
+    start ||
+      end ||
+      period.type ||
+      cfg.isUnifiedBillingUser !== undefined ||
+      cfg.is_unified_billing_user !== undefined ||
+      cfg.onDemandCap !== undefined ||
+      cfg.on_demand_cap !== undefined ||
+      cfg.prepaidBalance !== undefined ||
+      cfg.prepaid_balance !== undefined ||
+      (Array.isArray(cfg.history) && cfg.history.length),
+  );
+  if (!Number.isFinite(used) && hasBillingShape) used = 0;
+
   if (!Number.isFinite(used)) throw new GrokError('xAI answered, but not with usage numbers this app understands');
-  const period = cfg.currentPeriod || {};
-  const start = toMs(period.start) ?? toMs(cfg.billingPeriodStart);
-  const end = toMs(period.end) ?? toMs(cfg.billingPeriodEnd);
+
   const type = String(period.type || '');
   const label = /WEEKLY/i.test(type) ? 'Weekly' : /MONTHLY/i.test(type) ? 'Monthly' : 'Credits';
-  const products = [];
-  for (const p of Array.isArray(cfg.productUsage) ? cfg.productUsage : []) {
-    const pct = Number(p && p.usagePercent);
-    if (!p || typeof p.product !== 'string' || !Number.isFinite(pct)) continue;
-    products.push({ name: PRODUCTS[p.product] || p.product, usedPercent: Math.max(0, Math.min(100, pct)) });
-  }
-  const plan = body.subscriptionTier || body.subscription_tier_display || null;
+  const plan = formatPlan(
+    (body && (body.subscriptionTier || body.subscription_tier_display || body.subscription_tier)) ||
+      cfg.subscriptionTier ||
+      cfg.subscription_tier ||
+      null,
+  );
   return {
-    plan: typeof plan === 'string' ? plan : null,
+    plan,
     windows: [
       {
         key: 'credits',
@@ -107,6 +186,53 @@ function parseBilling(body) {
   };
 }
 
+/** Strips Grok Build's trailing "-build" routing suffix ("grok-4.7-build" -> "grok-4.7"). */
+function normalizeModelName(name) {
+  return String(name).trim().replace(/-build$/i, '');
+}
+
+/**
+ * Parses one Grok CLI session usage.json file into usage records.
+ * Returns { sessionId, records: [{ id, rec }] } or null.
+ */
+function parseUsageFile(text, fallbackId = '') {
+  let j;
+  try {
+    j = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!j || typeof j !== 'object') return null;
+  const sessionId = typeof j.sessionId === 'string' && j.sessionId ? j.sessionId : fallbackId;
+  if (!sessionId) return null;
+  const turns = Array.isArray(j.turns) && j.turns.length ? j.turns : j.session ? [{ turnNumber: 1, endedAt: j.updatedAt, ...j.session }] : [];
+  const records = [];
+  for (let idx = 0; idx < turns.length; idx++) {
+    const turn = turns[idx];
+    if (!turn || typeof turn !== 'object') continue;
+    const t = Date.parse(turn.endedAt || j.updatedAt);
+    if (!Number.isFinite(t)) continue;
+    const turnNo = Number.isFinite(turn.turnNumber) ? turn.turnNumber : idx + 1;
+    const byModel = turn.modelUsage && typeof turn.modelUsage === 'object' ? Object.entries(turn.modelUsage) : [];
+    const entries = byModel.length ? byModel : turn.primaryModelId ? [[turn.primaryModelId, turn]] : [];
+    for (const [rawModel, u] of entries) {
+      if (!rawModel || !u || typeof u !== 'object') continue;
+      const m = normalizeModelName(rawModel);
+      if (!m) continue;
+      const cr = num(u.cachedReadTokens);
+      const cw = num(u.cacheCreationTokens);
+      const i = Math.max(0, num(u.inputTokens) - cr - cw);
+      const o = num(u.outputTokens);
+      if (!i && !cw && !cr && !o) continue;
+      records.push({
+        id: `x:${sessionId}:${turnNo}:${m}`,
+        rec: { p: 'grok', m, t, i, cw, w1: 0, cr, o },
+      });
+    }
+  }
+  return { sessionId, records };
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function createGrok({ dir, fetchImpl = fetch, now = () => Date.now(), wait = sleep, issuer = ISSUER, usageUrl = USAGE_URL, settingsUrl = SETTINGS_URL, trust = trustedAuthUrl }) {
@@ -115,15 +241,26 @@ function createGrok({ dir, fetchImpl = fetch, now = () => Date.now(), wait = sle
   let loginRun = 0;
   let plan = null; // { name, at }: the usage reply does not name the plan, the settings one does
 
-  const apiHeaders = (token) => ({ Authorization: `Bearer ${token}`, 'x-xai-token-auth': 'xai-grok-cli', Accept: 'application/json' });
+  const apiHeaders = (token) => ({
+    Authorization: `Bearer ${token}`,
+    'x-xai-token-auth': 'xai-grok-cli',
+    'x-grok-client-version': CLIENT_VERSION,
+    'x-grok-client-identifier': 'grok-shell',
+    'User-Agent': 'xai-grok-cli',
+    Accept: 'application/json',
+  });
 
   /** The plan name ("SuperGrok"), asked for now and then. Null if xAI does not say. */
   async function planName(token) {
     if (plan && now() - plan.at < PLAN_TTL_MS) return plan.name;
     try {
       const res = await fetchImpl(settingsUrl, { headers: apiHeaders(token), signal: AbortSignal.timeout(15000) });
-      const name = res.ok ? (await res.json()).subscription_tier_display : null;
-      if (typeof name === 'string' && name) plan = { name, at: now() };
+      const doc = res.ok ? await res.json() : null;
+      const raw =
+        (doc && (doc.subscription_tier_display || doc.subscription_tier || (doc.settings && (doc.settings.subscription_tier_display || doc.settings.subscription_tier)))) ||
+        null;
+      const name = formatPlan(raw);
+      if (name) plan = { name, at: now() };
     } catch {
       /* the plan name is a nicety; usage still shows without it */
     }
@@ -235,20 +372,36 @@ function createGrok({ dir, fetchImpl = fetch, now = () => Date.now(), wait = sle
     return (await refreshing).access_token;
   }
 
+  async function fetchBillingUrl(url, token) {
+    const res = await fetchImpl(url, { headers: apiHeaders(token), signal: AbortSignal.timeout(20000) });
+    if (res.status === 401) return { retry: true, status: 401 };
+    if (res.status === 403) throw new GrokError(`xAI refused to show usage for this account (HTTP ${res.status})`, { needsLogin: false });
+    if (!res.ok) throw new GrokError(`xAI's usage service answered HTTP ${res.status}`);
+    try {
+      return { body: await res.json() };
+    } catch {
+      throw new GrokError('xAI answered, but not with usage numbers this app understands');
+    }
+  }
+
   async function fetchUsage() {
     for (const force of [false, true]) {
       const token = await accessToken(force);
-      const res = await fetchImpl(usageUrl, { headers: apiHeaders(token), signal: AbortSignal.timeout(20000) });
-      if (res.status === 401 && !force) continue;
-      if (res.status === 401 || res.status === 403) throw new GrokError(`xAI refused to show usage for this account (HTTP ${res.status})`, { needsLogin: res.status === 401 });
-      if (!res.ok) throw new GrokError(`xAI's usage service answered HTTP ${res.status}`);
-      let body;
-      try {
-        body = await res.json();
-      } catch {
-        throw new GrokError('xAI answered, but not with usage numbers this app understands');
+      const first = await fetchBillingUrl(usageUrl, token);
+      if (first.retry) {
+        if (!force) continue;
+        throw new GrokError('xAI refused to show usage for this account (HTTP 401)', { needsLogin: true });
       }
-      const usage = parseBilling(body);
+      let usage;
+      try {
+        usage = parseBilling(first.body);
+      } catch (err) {
+        if (usageUrl !== FALLBACK_USAGE_URL && usageUrl.includes('format=credits')) {
+          const fallback = await fetchBillingUrl(FALLBACK_USAGE_URL, token).catch(() => null);
+          if (fallback && fallback.body) usage = parseBilling(fallback.body);
+        }
+        if (!usage) throw err;
+      }
       if (!usage.plan) usage.plan = await planName(token);
       return usage;
     }
@@ -266,4 +419,4 @@ function createGrok({ dir, fetchImpl = fetch, now = () => Date.now(), wait = sle
   return { login, cancelLogin, fetchUsage, signedIn, logout, file };
 }
 
-module.exports = { createGrok, parseBilling, toMs, GrokError };
+module.exports = { createGrok, parseBilling, parseUsageFile, normalizeModelName, toMs, GrokError };

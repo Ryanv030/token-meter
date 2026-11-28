@@ -77,7 +77,7 @@ a limit passes 80% and again at 95%.
 
 | | Source | Covers | Exactness |
 |---|---|---|---|
-| Claude limits | Claude Code hands its status line the account's limit numbers; a small hook saves them. | Whole account, every device and app. | The provider's own figure. Only refreshes while a Claude Code session is active. |
+| Claude limits | Asked from Claude Code (`claude -p /usage`) every 5 minutes (including model-scoped limits such as Fable), with the optional status-line hook for instant updates during interactive terminal sessions. | Whole account, every device and app. | The provider's own figure. |
 | Codex limits | Asked from the Codex CLI (`codex app-server`, `account/rateLimits/read`) every 5 minutes. | Whole account. | The provider's own figure. |
 | Antigravity limits | Asked from the local Antigravity daemon (`~/.gemini/antigravity/daemon/*.json`) every 5 minutes. | Whole account. | The provider's own figure. Only refreshes while Antigravity is running. |
 | Grok limits | The app's own sign-in, then the usage service xAI's Grok CLI uses. | Whole account. | The provider's own figure, as a percentage of credits. That service is not a published API and may change or stop working. |

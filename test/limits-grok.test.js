@@ -17,6 +17,16 @@ test('an older reading from an idle session does not pull a limit back down', ()
   assert.equal(mergeWindows([win(40)], [win(45)])[0].usedPercent, 45);
   assert.equal(mergeWindows([win(40)], [win(2, 9000)])[0].usedPercent, 2); // a new window started
   assert.equal(mergeWindows([win(2, 9000)], [win(40, 2000)])[0].resetsAt, 9000); // stale window ignored
+  // Sub-second reset-time jitter is treated as the same window, not an older one.
+  const week = (pct, resetsAt, key = 'seven_day') => ({ key, label: 'Weekly', usedPercent: pct, resetsAt, windowMins: 10080 });
+  assert.equal(mergeWindows([week(12, 1796202000000)], [week(66, 1796201999992)])[0].usedPercent, 66);
+  // keepMissing preserves scoped windows (like Fable) when a partial status-line update arrives.
+  const prev = [week(66, 1796202000000), { key: 'seven_day_fable', label: 'Weekly Fable', usedPercent: 76, resetsAt: 1796202000000, windowMins: 10080 }];
+  const merged = mergeWindows(prev, [week(68, 1796202000000)], { keepMissing: true });
+  assert.deepEqual(merged.map((w) => [w.key, w.usedPercent]), [
+    ['seven_day', 68],
+    ['seven_day_fable', 76],
+  ]);
 });
 
 test('each limit alerts once per threshold, and not after it has reset', () => {

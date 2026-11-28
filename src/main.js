@@ -176,8 +176,25 @@ function readClaudeLimits() {
   }
   const windows = claude.parseLimits(snap);
   if (!windows.length) return;
-  providers.anthropic.windows = mergeWindows(providers.anthropic.windows, windows);
-  providers.anthropic.asOf = Number.isFinite(snap.saved_at) ? snap.saved_at * 1000 : st.mtimeMs;
+  const asOf = Number.isFinite(snap.saved_at) ? snap.saved_at * 1000 : st.mtimeMs;
+  if (providers.anthropic.asOf && asOf <= providers.anthropic.asOf) return;
+  providers.anthropic.windows = mergeWindows(providers.anthropic.windows, windows, { keepMissing: true });
+  providers.anthropic.asOf = asOf;
+  push();
+}
+
+async function readClaudeAccount() {
+  const bin = codex.findProgram('claude');
+  if (!bin) {
+    if (!providers.anthropic.windows.length) providers.anthropic.error = 'Claude Code is not installed';
+    return push();
+  }
+  try {
+    const acct = await claude.readAccount({ bin });
+    Object.assign(providers.anthropic, { windows: acct.windows, asOf: Date.now(), error: null });
+  } catch (err) {
+    providers.anthropic.error = err.message;
+  }
   push();
 }
 
@@ -256,7 +273,16 @@ async function readAntigravityAccount() {
 }
 
 const refreshAll = () =>
-  Promise.allSettled([scanLogs(), readCodexAccount(), readAntigravityAccount(), readGrok(), readClaudePlan(), refreshPrices(), Promise.resolve(readClaudeLimits())]);
+  Promise.allSettled([
+    scanLogs(),
+    readClaudeAccount(),
+    readCodexAccount(),
+    readAntigravityAccount(),
+    readGrok(),
+    readClaudePlan(),
+    refreshPrices(),
+    Promise.resolve(readClaudeLimits()),
+  ]);
 
 // ---------------------------------------------------------------- alerts and menu bar
 
@@ -409,6 +435,7 @@ app.whenReady().then(async () => {
 
   readClaudeLimits();
   setInterval(readClaudeLimits, CLAUDE_LIMITS_MS);
+  readClaudeAccount();
   readCodexAccount();
   readAntigravityAccount();
   readGrok();
@@ -417,6 +444,7 @@ app.whenReady().then(async () => {
   refreshPrices();
   setInterval(refreshPrices, PRICE_CHECK_MS);
   setInterval(() => {
+    readClaudeAccount();
     readCodexAccount();
     readAntigravityAccount();
     readGrok();

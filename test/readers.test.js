@@ -148,3 +148,75 @@ test('the Claude plan is named from what Claude Code reports', async () => {
   assert.equal(await claude.readPlan({ bin: '/x/claude', execFileImpl: fake('not json') }), null);
   assert.equal(await claude.readPlan({ bin: null }), null);
 });
+
+test('Claude /usage reports parse overall, model-scoped (Fable), 5-hour and extra usage limits', async () => {
+  const { EventEmitter } = require('events');
+  const report = {
+    rate_limits: {
+      limits: [
+        {
+          kind: 'weekly_scoped',
+          group: 'weekly',
+          percent: 76,
+          resets_at: '2026-12-02T08:59:59.992403+00:00',
+          scope: { model: { display_name: 'Fable' }, surface: null },
+        },
+        {
+          kind: 'weekly_all',
+          group: 'weekly',
+          percent: 66,
+          resets_at: '2026-12-02T08:59:59.740016+00:00',
+          scope: null,
+        },
+        {
+          kind: 'five_hour',
+          group: 'five_hour',
+          percent: 18,
+          resets_at: '2026-11-28T23:59:59.812+00:00',
+          scope: null,
+        },
+      ],
+      extra_usage: { is_enabled: false, monthly_limit: 20000, used_credits: 0, utilization: 0, currency: 'USD' },
+    },
+  };
+  const windows = claude.parseUsageReport(report);
+  assert.deepEqual(windows, [
+    { key: 'five_hour', label: '5-hour', usedPercent: 18, resetsAt: Date.parse('2026-11-29T00:00:00.000Z'), windowMins: 300 },
+    { key: 'seven_day', label: 'Weekly', usedPercent: 66, resetsAt: Date.parse('2026-12-02T09:00:00.000Z'), windowMins: 10080 },
+    { key: 'seven_day_fable', label: 'Weekly Fable', usedPercent: 76, resetsAt: Date.parse('2026-12-02T09:00:00.000Z'), windowMins: 10080 },
+  ]);
+
+  // Enabled extra_usage is included as a trailing window.
+  const withExtra = claude.parseUsageReport({
+    rate_limits: {
+      limits: [report.rate_limits.limits[1]],
+      extra_usage: { is_enabled: true, monthly_limit: 20000, used_credits: 5000, utilization: 25, currency: 'USD' },
+    },
+  });
+  assert.deepEqual(withExtra.map((w) => [w.key, w.label, w.usedPercent]), [
+    ['seven_day', 'Weekly', 66],
+    ['extra_usage', 'Extra usage', 25],
+  ]);
+
+  // readAccount reads stream-json NDJSON output via spawnImpl.
+  const fakeSpawn = (stdout, code = 0, stderr = '') => () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {};
+    process.nextTick(() => {
+      if (stdout) child.stdout.emit('data', Buffer.from(stdout));
+      if (stderr) child.stderr.emit('data', Buffer.from(stderr));
+      child.emit('close', code);
+    });
+    return child;
+  };
+  const ndjson = `{"type":"system","subtype":"init"}\n${JSON.stringify({ type: 'user', usage_report: report })}\n{"type":"result","subtype":"success"}\n`;
+  const acct = await claude.readAccount({ bin: '/x/claude', spawnImpl: fakeSpawn(ndjson) });
+  assert.equal(acct.windows.length, 3);
+  assert.equal(acct.windows[2].key, 'seven_day_fable');
+  assert.equal(acct.windows[2].usedPercent, 76);
+
+  await assert.rejects(claude.readAccount({ bin: null }), /not installed/);
+  await assert.rejects(claude.readAccount({ bin: '/x/claude', spawnImpl: fakeSpawn('', 1, 'not logged in\n') }), /not logged in/);
+});

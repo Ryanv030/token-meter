@@ -3,9 +3,19 @@
 // Claude Code keeps a transcript of every session under ~/.claude/projects.
 // Each model reply in it carries the token counts Anthropic reported.
 
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
+const os = require('os');
+const path = require('path');
 
 const num = (v) => (Number.isFinite(v) && v > 0 ? v : 0);
+
+/** Ensures Finder-launched apps can still find helper binaries referenced via env. */
+function withBinPath(env = process.env) {
+  const extra = [path.join(os.homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
+  const current = (env.PATH || '').split(':').filter(Boolean);
+  const merged = [...extra.filter((d) => !current.includes(d)), ...current];
+  return { ...env, PATH: merged.join(':') };
+}
 
 /** One transcript line -> { id, rec } for a model reply, or null for anything else. */
 function parseLine(buf) {
@@ -68,6 +78,167 @@ function parseLimits(snapshot) {
   return out.sort((a, b) => order(a) - order(b));
 }
 
+/** Rounds a reset timestamp to the nearest minute so sub-second API jitter does not shift window IDs. */
+function parseResetMs(v) {
+  let ms = null;
+  if (typeof v === 'string') {
+    ms = Date.parse(v);
+  } else {
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) ms = n < 1e12 ? n * 1000 : n;
+  }
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  return Math.round(ms / 60000) * 60000;
+}
+
+function scopeLabel(part) {
+  if (!part) return null;
+  if (typeof part === 'string') return part.trim() || null;
+  if (typeof part === 'object') return part.display_name || part.displayName || part.name || part.id || null;
+  return null;
+}
+
+/**
+ * Structured `usage_report.rate_limits` returned by `claude -p --output-format stream-json --verbose /usage`
+ * -> a list of windows (including model-scoped limits such as Fable).
+ */
+function parseUsageReport(report) {
+  const rl = (report && report.usage_report && report.usage_report.rate_limits) || (report && report.rate_limits) || report;
+  if (!rl || !Array.isArray(rl.limits)) return [];
+  const out = [];
+  for (const item of rl.limits) {
+    if (!item || typeof item !== 'object') continue;
+    const used = Number(item.percent ?? item.used_percentage ?? item.utilization);
+    if (!Number.isFinite(used)) continue;
+    const kind = String(item.kind || '').toLowerCase();
+    const group = String(item.group || '').toLowerCase();
+    let baseKey;
+    let baseLabel;
+    let windowMins = null;
+    if (group === 'five_hour' || group === 'session' || kind.startsWith('five_hour') || kind.startsWith('session') || kind === '5h') {
+      baseKey = 'five_hour';
+      baseLabel = '5-hour';
+      windowMins = MINUTES.five_hour;
+    } else if (group === 'weekly' || kind.startsWith('weekly') || kind.startsWith('seven_day')) {
+      baseKey = 'seven_day';
+      baseLabel = 'Weekly';
+      windowMins = MINUTES.seven_day;
+    } else {
+      baseKey = kind || group || 'limit';
+      const pretty = baseKey.replace(/_/g, ' ');
+      baseLabel = pretty.charAt(0).toUpperCase() + pretty.slice(1);
+    }
+    const scope = item.scope && typeof item.scope === 'object' ? item.scope : null;
+    const parts = scope ? [scopeLabel(scope.model), scopeLabel(scope.surface)].filter(Boolean) : [];
+    const scoped = parts.length > 0;
+    const slug = parts.join('_').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+    out.push({
+      key: scoped && slug ? `${baseKey}_${slug}` : baseKey,
+      label: scoped ? `${baseLabel} ${parts.join(' ')}` : baseLabel,
+      usedPercent: used,
+      resetsAt: parseResetMs(item.resets_at),
+      windowMins,
+      _scoped: scoped ? 1 : 0,
+    });
+  }
+  const eu = rl.extra_usage;
+  if (eu && eu.is_enabled === true) {
+    const lim = Number(eu.monthly_limit);
+    const usedCredits = Number(eu.used_credits);
+    const util = Number(eu.utilization);
+    let pct = null;
+    if (Number.isFinite(lim) && lim > 0 && Number.isFinite(usedCredits) && usedCredits >= 0) pct = (usedCredits / lim) * 100;
+    else if (Number.isFinite(util)) pct = util;
+    if (pct != null) {
+      out.push({ key: 'extra_usage', label: 'Extra usage', usedPercent: pct, resetsAt: parseResetMs(eu.resets_at), windowMins: null, _scoped: 1 });
+    }
+  }
+  const order = (w) => (w.windowMins == null ? 1e9 : w.windowMins);
+  out.sort((a, b) => order(a) - order(b) || a._scoped - b._scoped);
+  return out.map(({ _scoped, ...w }) => w);
+}
+
+/** Parses NDJSON output from `claude -p --output-format stream-json --verbose /usage`. */
+function parseUsageStream(output) {
+  let found = null;
+  for (const line of String(output || '').split('\n')) {
+    if (!line.includes('usage_report')) continue;
+    let j;
+    try {
+      j = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (j && j.usage_report && j.usage_report.rate_limits) found = j.usage_report;
+  }
+  if (!found) return null;
+  const windows = parseUsageReport(found);
+  return windows.length ? { windows } : null;
+}
+
+const USAGE_ARGS = [
+  '-p',
+  '--no-session-persistence',
+  '--strict-mcp-config',
+  '--setting-sources',
+  '',
+  '--tools',
+  '',
+  '--output-format',
+  'stream-json',
+  '--verbose',
+  '/usage',
+];
+
+/**
+ * Asks Claude Code for the account's live usage limits via its local `/usage` command.
+ * Runs with no hooks, no MCP servers, no tools, and no saved session; never reads sign-in tokens.
+ * Resolves to `{ windows }` or rejects with a short reason.
+ */
+function readAccount({ bin, timeoutMs = 25000, spawnImpl = spawn } = {}) {
+  return new Promise((resolve, reject) => {
+    if (!bin) return reject(new Error('Claude Code is not installed'));
+    let child;
+    try {
+      child = spawnImpl(bin, USAGE_ARGS, { cwd: os.tmpdir(), stdio: ['ignore', 'pipe', 'pipe'], env: withBinPath() });
+    } catch (err) {
+      return reject(new Error(`Could not start Claude Code: ${err.message}`));
+    }
+    let out = '';
+    let errText = '';
+    let done = false;
+    const finish = (err, value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (err) {
+        try {
+          child.kill();
+        } catch {
+          /* already gone */
+        }
+        reject(err);
+      } else {
+        resolve(value);
+      }
+    };
+    const timer = setTimeout(() => finish(new Error('Claude Code did not answer in time')), timeoutMs);
+    child.on('error', (err) => finish(new Error(`Could not start Claude Code: ${err.message}`)));
+    child.stdout.on('data', (chunk) => {
+      if (out.length < 4 * 1024 * 1024) out += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      if (errText.length < 64 * 1024) errText += chunk;
+    });
+    child.on('close', (code) => {
+      const parsed = parseUsageStream(out);
+      if (parsed) return finish(null, parsed);
+      const detail = errText.trim().split('\n')[0];
+      finish(new Error(detail || (code ? `Claude Code exited with code ${code}` : 'Claude Code returned no limit numbers')));
+    });
+  });
+}
+
 // Plans whose public name differs from the id Claude Code reports.
 const PLAN_NAMES = { max_20x: 'Ultra' };
 
@@ -91,7 +262,7 @@ function planLabel(status) {
 function readPlan({ bin, execFileImpl = execFile } = {}) {
   return new Promise((resolve) => {
     if (!bin) return resolve(null);
-    execFileImpl(bin, ['auth', 'status'], { timeout: 20000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+    execFileImpl(bin, ['auth', 'status'], { timeout: 20000, maxBuffer: 1024 * 1024, env: withBinPath() }, (err, stdout) => {
       try {
         resolve(planLabel(JSON.parse(String(stdout))));
       } catch {
@@ -101,4 +272,4 @@ function readPlan({ bin, execFileImpl = execFile } = {}) {
   });
 }
 
-module.exports = { parseLine, parseLimits, planLabel, readPlan };
+module.exports = { parseLine, parseLimits, parseUsageReport, parseUsageStream, readAccount, planLabel, readPlan };

@@ -354,7 +354,7 @@ function limitGroup(id, now) {
     );
   } else if (!p.windows.length) {
     const waiting = {
-      anthropic: 'No limit numbers yet. They arrive the next time a Claude Code session is active.',
+      anthropic: 'No limit numbers yet. They arrive once Claude Code answers.',
       openai: 'No limit numbers yet. They arrive once Codex answers.',
       antigravity: 'No limit numbers yet. They arrive while Antigravity is running.',
       grok: 'Waiting for xAI to answer…',

@@ -12,6 +12,8 @@ const codex = require('./sources/codex');
 const antigravity = require('./sources/antigravity');
 const { createGrok } = require('./sources/grok');
 const { mergeWindows, hasReset, dueAlerts } = require('./limits');
+const { CapacityLog } = require('./capacity');
+const remote = require('./remote');
 const pricing = require('./pricing');
 
 // A separate data folder (used for testing) also gives a separate instance.
@@ -29,12 +31,14 @@ const PLAN_MS = 60 * 60 * 1000;
 const PRICE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const PRICE_CHECK_MS = 60 * 60 * 1000;
 const SAVE_MS = 60 * 1000;
+const CAPACITY_MS = 60 * 1000;
 // Tokens the Codex account used that this Mac's logs do not show (another computer, mostly).
 
 const dataDir = app.getPath('userData');
 const claudeLimitsFile = path.join(dataDir, 'claude-limits.json');
 const alertsFile = path.join(dataDir, 'alerts.json');
 const pricesFile = path.join(dataDir, 'prices.json');
+const machinesFile = path.join(dataDir, 'machines.json');
 const pageFile = path.join(__dirname, '..', 'renderer', 'index.html');
 const pageUrl = pathToFileURL(pageFile).href;
 // The folders Claude Code and Codex keep their logs in; both honour these variables.
@@ -58,15 +62,22 @@ const scanner = new Scanner({
   cacheFile: path.join(dataDir, 'scan-cache.json'),
 });
 const grok = createGrok({ dir: dataDir });
+// Tokens per full limit window, week after week: kept so a quiet cut to a limit shows up.
+const capacity = new CapacityLog({ file: path.join(dataDir, 'capacity-history.json') });
 
 let win;
 let tray;
 let quitting = false;
 let pushTimer = null;
 let scanning = null; // { done, total } during the first read of the logs
+let scanned = false; // capacity needs the logs read once, or it counts too few tokens
 let claudeLimitsMtime = 0;
 let seenAlerts = new Set();
 let priceBook = new pricing.PriceBook(null);
+// Other machines whose token counts are fetched over SSH: { host, node, users, lastT: { user: ms }, at, error, count, pulling }.
+// `users` are read with sudo -u on that machine; none means the SSH login user.
+let machines = [];
+let pullingMachines = null;
 
 const providers = {
   anthropic: { name: 'Claude', plan: null, windows: [], asOf: null, error: null },
@@ -79,7 +90,17 @@ const providers = {
 
 function snapshot() {
   const prices = { source: priceBook.table.source, fetchedAt: priceBook.table.fetchedAt };
-  return { at: Date.now(), scanning, providers, rows: store.rows(), savings: store.savingsRows(), days: scanner.days, prices };
+  return {
+    at: Date.now(),
+    scanning,
+    providers,
+    rows: store.rows(),
+    savings: store.savingsRows(),
+    days: scanner.days,
+    prices,
+    capacity: capacity.series(),
+    machines: machines.map(({ host, node, users, at, error, count, pulling }) => ({ host, node, users, at, error, count, pulling: !!pulling })),
+  };
 }
 
 function push() {
@@ -180,7 +201,7 @@ function readClaudeLimits() {
   if (providers.anthropic.asOf && asOf <= providers.anthropic.asOf) return;
   providers.anthropic.windows = mergeWindows(providers.anthropic.windows, windows, { keepMissing: true });
   providers.anthropic.asOf = asOf;
-  push();
+  recordCapacity();
 }
 
 async function readClaudeAccount() {
@@ -195,7 +216,7 @@ async function readClaudeAccount() {
   } catch (err) {
     providers.anthropic.error = err.message;
   }
-  push();
+  recordCapacity();
 }
 
 async function readClaudePlan() {
@@ -214,7 +235,7 @@ async function readCodexAccount() {
   } catch (err) {
     providers.openai.error = err.message;
   }
-  push();
+  recordCapacity();
 }
 
 async function readGrok() {
@@ -223,6 +244,7 @@ async function readGrok() {
   try {
     const usage = await grok.fetchUsage();
     Object.assign(providers.grok, { plan: usage.plan, windows: usage.windows, products: usage.products, asOf: Date.now(), error: null });
+    recordCapacity();
   } catch (err) {
     providers.grok.error = err.message;
     if (err.needsLogin) {
@@ -269,12 +291,117 @@ async function readAntigravityAccount() {
   } catch (err) {
     providers.antigravity.error = err.message;
   }
+  recordCapacity();
+}
+
+// ---------------------------------------------------------------- other machines
+
+function loadMachines() {
+  try {
+    const list = JSON.parse(fs.readFileSync(machinesFile, 'utf8'));
+    machines = (Array.isArray(list) ? list : [])
+      .filter((m) => m && remote.validHost(m.host) && remote.validNode(m.node ?? null))
+      .map((m) => ({
+        host: m.host,
+        node: m.node || null,
+        users: (Array.isArray(m.users) ? m.users : []).filter((u) => u && remote.validUser(u)),
+        lastT: m.lastT && typeof m.lastT === 'object' ? m.lastT : {},
+        at: Number(m.at) || null,
+        error: null,
+        count: Number(m.count) || 0,
+      }));
+  } catch {
+    machines = [];
+  }
+}
+
+function saveMachines() {
+  const list = machines.map(({ host, node, users, lastT, at, count }) => ({ host, node, users, lastT, at, count }));
+  fs.promises.writeFile(machinesFile, JSON.stringify(list, null, 2), { mode: 0o600 }).catch(() => {});
+}
+
+/** Records from another machine are kept under its name (and user), so removing it removes them. */
+const machinePrefix = (host, user = null) => `@${host}/${user ? `${user}/` : ''}`;
+
+async function pullMachine(m) {
+  if (m.pulling) return;
+  m.pulling = true;
   push();
+  const errors = [];
+  for (const user of m.users.length ? m.users : [null]) {
+    const prefix = machinePrefix(m.host, user);
+    const key = user || '';
+    try {
+      let have = false;
+      for (const id of store.records.keys()) {
+        if (id.startsWith(prefix)) {
+          have = true;
+          break;
+        }
+      }
+      // Replies already fetched can still grow (they are logged as they stream), so look back a few hours.
+      // With nothing kept from this user (the scan cache was cleared), fetch everything again.
+      const last = m.lastT[key] || 0;
+      const since = have && last ? last - 6 * 3600 * 1000 : Date.now() - scanner.days * DAY;
+      const data = await remote.pull({ host: m.host, user, node: m.node, since });
+      for (const row of data.records) {
+        const hit = remote.toRecord(row);
+        if (!hit) continue;
+        store.put(prefix + hit.id, hit.rec);
+        if (hit.rec.t > (m.lastT[key] || 0)) m.lastT[key] = hit.rec.t;
+      }
+    } catch (err) {
+      errors.push(user ? `${user}: ${err.message}` : err.message);
+    }
+  }
+  let count = 0;
+  const all = machinePrefix(m.host);
+  for (const id of store.records.keys()) if (id.startsWith(all)) count++;
+  Object.assign(m, { at: Date.now(), error: errors.length ? errors.join(' · ') : null, count, pulling: false });
+  saveMachines();
+}
+
+/** Fetches every machine's new token counts, one at a time. Passes never overlap. */
+function pullMachines() {
+  if (!scanned) return Promise.resolve(); // the scan cache must be loaded first, or it would be overwritten
+  pullingMachines ??= (async () => {
+    for (const m of [...machines]) if (machines.includes(m)) await pullMachine(m);
+  })().finally(() => {
+    pullingMachines = null;
+    recordCapacity();
+  });
+  return pullingMachines;
+}
+
+function addMachine(host, node, users) {
+  host = String(host || '').trim();
+  node = node ? String(node).trim() : null;
+  users = [...new Set(String(users || '').split(/[\s,]+/).filter(Boolean))];
+  if (!remote.validHost(host)) throw new Error('Use the name you type after "ssh", such as vps or me@vps');
+  if (!remote.validNode(node)) throw new Error('Not a valid path to node');
+  const badUser = users.find((u) => !remote.validUser(u));
+  if (badUser) throw new Error(`Not a valid user name: ${badUser}`);
+  if (machines.some((m) => m.host === host)) throw new Error('Already added');
+  const m = { host, node, users, lastT: {}, at: null, error: null, count: 0 };
+  machines.push(m);
+  saveMachines();
+  push();
+  pullMachine(m).then(recordCapacity);
+}
+
+function removeMachine(host) {
+  const i = machines.findIndex((m) => m.host === host);
+  if (i < 0) return;
+  machines.splice(i, 1);
+  store.dropPrefix(machinePrefix(host));
+  saveMachines();
+  recordCapacity();
 }
 
 const refreshAll = () =>
   Promise.allSettled([
     scanLogs(),
+    pullMachines(),
     readClaudeAccount(),
     readCodexAccount(),
     readAntigravityAccount(),
@@ -283,6 +410,18 @@ const refreshAll = () =>
     refreshPrices(),
     Promise.resolve(readClaudeLimits()),
   ]);
+
+// ---------------------------------------------------------------- limit size over time
+
+/** Measures each provider's long limits against the tokens in the logs, after a new limit reading or a minute. */
+function recordCapacity() {
+  if (!scanned) return push();
+  const records = [...store.records.values()];
+  for (const [id, p] of Object.entries(providers)) {
+    if (p.asOf && p.windows.length) capacity.record(id, p.windows, records, p.asOf, { resetCredits: p.resetCredits ?? null });
+  }
+  push();
+}
 
 // ---------------------------------------------------------------- alerts and menu bar
 
@@ -386,14 +525,23 @@ app.on('web-contents-created', (_e, contents) => {
 
 /** Answers a request from the page, and only from the app's own page. */
 function handle(channel, fn) {
-  ipcMain.handle(channel, (event) => {
+  ipcMain.handle(channel, (event, ...args) => {
     if (!event.senderFrame || event.senderFrame.url !== pageUrl) throw new Error('Not allowed');
-    return fn();
+    return fn(...args);
   });
 }
 
 handle('state:get', () => snapshot());
 handle('refresh', () => refreshAll().then(() => true));
+handle('machines:add', (host, node, users) => {
+  try {
+    addMachine(host, node, users);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+handle('machines:remove', (host) => removeMachine(String(host)));
 handle('grok:sign-in', () => {
   grokSignIn();
 });
@@ -418,6 +566,7 @@ app.on('window-all-closed', () => {});
 app.on('before-quit', () => {
   quitting = true;
   scanner.saveCache();
+  capacity.save();
 });
 
 app.whenReady().then(async () => {
@@ -428,6 +577,8 @@ app.whenReady().then(async () => {
   loadAlerts();
   loadPrices();
   scanner.loadCache();
+  capacity.load();
+  loadMachines();
   createWindow();
   tray = new Tray(nativeImage.createEmpty());
   tray.setToolTip('Token Meter: share of each limit used (Claude, Codex, Antigravity, Grok)');
@@ -448,11 +599,19 @@ app.whenReady().then(async () => {
     readCodexAccount();
     readAntigravityAccount();
     readGrok();
+    pullMachines();
   }, ACCOUNT_MS);
   await scanLogs(true);
   scanner.saveCache();
+  scanned = true;
+  recordCapacity();
+  pullMachines();
   setInterval(() => scanLogs().catch(() => {}), SCAN_MS);
-  setInterval(() => scanner.saveCache(), SAVE_MS);
+  setInterval(recordCapacity, CAPACITY_MS);
+  setInterval(() => {
+    scanner.saveCache();
+    capacity.save();
+  }, SAVE_MS);
   // Countdowns and "has it reset" change with the clock even when no data does.
   setInterval(updateTray, 60 * 1000);
 

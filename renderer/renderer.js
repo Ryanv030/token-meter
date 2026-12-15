@@ -313,6 +313,202 @@ function limitWindowCard(id, w, now, extra = {}) {
           ),
         ),
       ),
+    extra.capacity || null,
+  );
+}
+
+// ---------------------------------------------------------------- TOKENS PER WEEK AND LIMIT SIZE
+
+const openHistory = new Set(); // `${provider}|${key}` rows whose week table is shown
+const MIN_CAP_PCT = 5; // matches MIN_PCT in src/capacity.js
+
+function capacitySeries(id, key) {
+  return (state.capacity || []).find((c) => c.provider === id && c.key === key) || null;
+}
+
+const shortDate = (ms) => new Date(ms).toLocaleDateString([], { month: 'short', day: 'numeric' });
+const pctChange = (c) => (Math.round(c * 100) === 0 ? '±0%' : `${c > 0 ? '+' : '−'}${Math.abs(Math.round(c * 100))}%`);
+const periodWord = (mins) => (Math.abs(mins - 7 * 24 * 60) < 60 ? 'week' : mins >= 27 * 24 * 60 ? 'month' : `${Math.round(mins / 1440)} days`);
+const resetWords = (wk) => {
+  if (!wk.resets) return null;
+  const n = wk.resets === 1 ? 'once' : `${wk.resets} times`;
+  if (wk.creditResets === wk.resets) return `Reset early ${n} with a reset credit`;
+  return `Reset early ${n}`;
+};
+
+/** "Fable 426M · other models 797M" for an all-models window with model-scoped limits beside it. */
+function splitWords(wk) {
+  const named = wk.parts.map((p) => `${String(p.label).replace(/^weekly\s*/i, '') || p.key} ${tokens(p.tokens)}`);
+  const rest = wk.total - wk.parts.reduce((sum, p) => sum + p.tokens, 0);
+  return [...named, `other models ${tokens(Math.max(0, rest))}`].join(' · ');
+}
+
+function capacityTip(e, wk, period) {
+  const x = wk.implied;
+  tip.replaceChildren(
+    h('div', { class: 'tip-head' }, `${period === 'week' ? 'Week' : 'Window'} ${wk.done ? 'ending' : 'ends'} ${shortDate(wk.closes)}${wk.done ? '' : ' (so far)'}`),
+    h('div', { class: 'tip-row' }, h('span', null, 'Tokens used'), h('strong', null, tokens(wk.total))),
+    wk.totalCost != null && h('div', { class: 'tip-row' }, h('span', null, 'API value'), h('strong', null, moneyShort(wk.totalCost))),
+    wk.parts && wk.parts.length > 0 && h('div', { class: 'tip-row' }, h('span', null, splitWords(wk))),
+    h('div', { class: 'tip-row' }, h('span', null, 'Limit used'), h('strong', null, `${Math.floor(wk.pct)}%`)),
+    h('div', { class: 'tip-row' }, h('span', null, `Full ${period}`), h('strong', null, x ? `≈ ${tokens(x.tokens)}` : '–')),
+    resetWords(wk) && h('div', { class: 'tip-row' }, h('span', null, resetWords(wk))),
+  );
+  tip.hidden = false;
+  const r = tip.getBoundingClientRect();
+  tip.style.left = `${Math.min(e.clientX + 14, window.innerWidth - r.width - 8)}px`;
+  tip.style.top = `${Math.max(8, e.clientY - r.height - 10)}px`;
+}
+
+/** Tokens used per window, newest on the right; the open one lighter, since it is still filling. */
+function capacityBars(id, series, period) {
+  const weeks = series.weeks.slice(-12);
+  const top = Math.max(...weeks.map((w) => w.total), 1);
+  return h(
+    'div',
+    { class: 'cap-bars', role: 'img', 'aria-label': `Tokens used per ${period}, last ${weeks.length}` },
+    weeks.map((wk) =>
+      h(
+        'div',
+        { class: 'cap-slot', onmousemove: (e) => capacityTip(e, wk, period), onmouseleave: hideTip },
+        h('div', {
+          class: `cap-bar ${id}${wk.total > 0 ? '' : ' none'}${wk.done ? '' : ' partial'}`,
+          style: { height: wk.total > 0 ? `${Math.max(6, (wk.total / top) * 100)}%` : '3px' },
+        }),
+      ),
+    ),
+  );
+}
+
+function capacityTable(series, period) {
+  const rows = [...series.weeks].reverse();
+  return h(
+    'table',
+    { class: 'cap-table' },
+    h(
+      'thead',
+      null,
+      h(
+        'tr',
+        null,
+        h('th', { class: 'left' }, `${period === 'week' ? 'Week' : 'Window'} ending`),
+        h('th', null, 'Tokens used'),
+        h('th', null, 'API value'),
+        h('th', null, 'Limit used'),
+        h('th', null, `Full ${period}`),
+        h('th', { class: 'left' }, 'Resets'),
+      ),
+    ),
+    h(
+      'tbody',
+      null,
+      rows.map((wk) =>
+        h(
+          'tr',
+          null,
+          h('td', { class: 'left' }, shortDate(wk.closes), wk.done ? '' : h('span', { class: 'cap-so-far' }, ' so far')),
+          h('td', null, tokens(wk.total)),
+          h('td', null, wk.totalCost != null ? moneyShort(wk.totalCost) : '–'),
+          h('td', null, `${Math.floor(wk.pct)}%`),
+          h('td', null, wk.implied ? `≈ ${tokens(wk.implied.tokens)}` : '–'),
+          h('td', { class: 'left' }, wk.resets ? `${wk.resets}${wk.creditResets ? ' (credit)' : ''}` : ''),
+        ),
+      ),
+    ),
+  );
+}
+
+/** Tokens used so far this window, the window's full size, its history, and whether it has shrunk. */
+function capacityFooter(id, w, now) {
+  if (!w.windowMins || w.windowMins < 1440 || w.resetsAt == null) return null;
+  const series = capacitySeries(id, w.key);
+  const period = periodWord(w.windowMins);
+  const current = series && series.weeks.find((wk) => !wk.done && Math.abs(wk.end - w.resetsAt) < 10 * 60000);
+  const latestSized = series && [...series.weeks].reverse().find((wk) => wk.implied);
+  const sized = current && current.implied ? current : latestSized;
+
+  const used = current
+    ? h(
+        'span',
+        { class: 'cap-head' },
+        h('span', { class: 'cap-label' }, `Used this ${period}`),
+        h('strong', null, `${tokens(current.total)} tokens`),
+        current.totalCost != null && h('span', { class: 'cap-sub' }, `· ${moneyShort(current.totalCost)} API value`),
+        current.parts && current.parts.length > 0 && h('span', { class: 'cap-sub' }, `· ${splitWords(current)}`),
+      )
+    : h('span', { class: 'cap-head' }, h('span', { class: 'cap-label' }, `Used this ${period}`), h('span', { class: 'cap-sub' }, 'counting…'));
+
+  const sizeBits = [];
+  if (sized) {
+    const x = sized.implied;
+    sizeBits.push(
+      h(
+        'span',
+        { title: `Between ${tokens(x.tokens / (1 + x.spread))} and ${tokens(x.tokens / Math.max(0.01, 1 - x.spread))}: the share used is given in whole percents` },
+        `Full ${period} ≈ ${tokens(x.tokens)} tokens${x.cost != null ? ` (${moneyShort(x.cost)})` : ''}`,
+      ),
+    );
+    if (sized !== current) sizeBits.push(` as of the ${period} ending ${shortDate(sized.closes)}`);
+  } else {
+    sizeBits.push(`Full ${period} size ${w.usedPercent < MIN_CAP_PCT ? `measured once ${MIN_CAP_PCT}% is used` : 'measuring…'}`);
+  }
+
+  const t = series && series.trend;
+  let badge = null;
+  if (t && t.flag === 'down') {
+    badge = h('span', { class: 'limit-flag critical', title: `Full ${period} size against the median of the ${t.against} before` }, h('i'), `Limit down ${pctChange(t.tokens.change).slice(1)} vs usual`);
+  } else if (t && t.flag === 'mixed') {
+    const what = t.tokens && t.tokens.change <= -0.15 ? `Size in tokens ${pctChange(t.tokens.change)}` : `Size in API value ${pctChange(t.cost.change)}`;
+    badge = h('span', { class: 'limit-flag warning', title: 'Only one of tokens and API value fell: more likely a change in models or caching than a smaller limit' }, h('i'), `${what} vs usual`);
+  } else if (t && t.tokens) {
+    badge = h('span', { class: 'cap-steady', title: `Full ${period} size against the median of the ${t.against} before` }, `size ${pctChange(t.tokens.change)} vs usual`);
+  }
+
+  const notes = [];
+  const resets = current && resetWords(current);
+  if (resets) notes.push(`${resets} this ${period}; the size is measured from the fullest stretch.`);
+  const others = (state.machines || []).length;
+  notes.push(
+    others
+      ? `Counts this Mac and ${others === 1 ? state.machines[0].host : `${others} other machines`}. Use anywhere else (chat apps, cloud sessions) counts toward the % but not here, so the full ${period} is a floor.`
+      : `This Mac only: tokens used elsewhere count toward the % but not here, so the full ${period} is a floor. Add other machines below.`,
+  );
+
+  const rowKey = `${id}|${w.key}`;
+  const open = openHistory.has(rowKey);
+  const hasHistory = series && series.weeks.length > 0;
+  return h(
+    'div',
+    { class: 'cap' },
+    h(
+      'div',
+      { class: 'cap-text' },
+      h('div', { class: 'cap-line' }, used),
+      h('div', { class: 'cap-line cap-size' }, ...sizeBits, badge),
+      h(
+        'p',
+        { class: 'cap-note' },
+        notes.join(' '),
+        ' ',
+        hasHistory &&
+          h(
+            'button',
+            {
+              class: 'link',
+              type: 'button',
+              'aria-expanded': String(open),
+              onclick: () => {
+                if (open) openHistory.delete(rowKey);
+                else openHistory.add(rowKey);
+                renderLimits();
+              },
+            },
+            open ? 'Hide weeks' : 'All weeks',
+          ),
+      ),
+    ),
+    hasHistory && capacityBars(id, series, period),
+    open && hasHistory && capacityTable(series, period),
   );
 }
 
@@ -366,6 +562,7 @@ function limitGroup(id, now) {
         limitWindowCard(id, w, now, {
           resetCredits: id === 'openai' && idx === p.windows.length - 1 ? p.resetCredits : null,
           products: id === 'grok' && idx === 0 ? p.products : null,
+          capacity: capacityFooter(id, w, now),
         }),
       );
     });
@@ -387,10 +584,76 @@ function limitGroup(id, now) {
   );
 }
 
+// ---------------------------------------------------------------- OTHER MACHINES
+
+let machineDraft = { host: '', users: '', node: '', error: null, busy: false };
+
+function machineRow(m, now) {
+  const status = m.pulling
+    ? 'Fetching…'
+    : m.error
+      ? null
+      : m.at
+        ? `${m.count.toLocaleString()} replies from the last 30 days · fetched ${ago(now - m.at)}`
+        : 'Not fetched yet';
+  return h(
+    'div',
+    { class: 'machine-row' },
+    h('div', { class: 'machine-name' }, h('strong', null, m.host), m.users && m.users.length > 0 && h('span', { class: 'cap-sub' }, `as ${m.users.join(', ')}`), m.node && h('span', { class: 'cap-sub' }, m.node)),
+    status ? h('span', { class: 'machine-status' }, status) : h('p', { class: 'err' }, m.error),
+    h('button', { class: 'link', type: 'button', onclick: () => window.tokenMeter.removeMachine(m.host) }, 'Remove'),
+  );
+}
+
+function machinesGroup(now) {
+  const list = state.machines || [];
+  const submit = async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    machineDraft = { host: form.host.value, users: form.users.value, node: form.node.value, error: null, busy: true };
+    const res = await window.tokenMeter.addMachine(machineDraft.host.trim(), machineDraft.node.trim() || null, machineDraft.users.trim());
+    machineDraft = res && res.ok ? { host: '', users: '', node: '', error: null, busy: false } : { ...machineDraft, error: (res && res.error) || 'Could not add it', busy: false };
+    renderLimits();
+  };
+  return h(
+    'section',
+    { class: 'limit-group', 'aria-label': 'Other machines' },
+    h('div', { class: 'limit-group-head' }, h('h2', { class: 'limit-group-title' }, 'Other machines'), h('div', { class: 'limit-group-meta' }, h('span', null, 'Token counts over SSH'))),
+    h(
+      'div',
+      { class: 'limit-card stack' },
+      list.map((m) => machineRow(m, now)),
+      h(
+        'form',
+        { class: 'machine-form', onsubmit: submit },
+        h('input', { name: 'host', class: 'field', placeholder: 'SSH host, e.g. vps', value: machineDraft.host, oninput: (e) => (machineDraft.host = e.target.value), autocomplete: 'off', spellcheck: 'false', 'aria-label': 'SSH host' }),
+        h('input', { name: 'users', class: 'field narrow', placeholder: 'Users (optional): ci, agent', value: machineDraft.users, oninput: (e) => (machineDraft.users = e.target.value), autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Users to read on that machine' }),
+        h('input', { name: 'node', class: 'field narrow', placeholder: 'Path to node (optional)', value: machineDraft.node, oninput: (e) => (machineDraft.node = e.target.value), autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Path to node on that machine' }),
+        h('button', { class: 'btn', type: 'submit', disabled: machineDraft.busy }, 'Add machine'),
+      ),
+      machineDraft.error && h('p', { class: 'err' }, machineDraft.error),
+      h(
+        'p',
+        { class: 'cap-note' },
+        'Every 5 minutes this Mac runs ',
+        h('code', null, 'ssh <host>'),
+        ', sends a small script to Node there, and gets back token counts only: no prompts, replies or files. It must log in without a prompt (a key, or Tailscale SSH). With users listed, it reads each one through ',
+        h('code', null, 'sudo -n -u <user>'),
+        ', which needs passwordless sudo. That machine\'s Claude Code, Codex, Antigravity and Grok use then counts everywhere in this app.',
+      ),
+    ),
+  );
+}
+
 function renderLimits() {
   const now = Date.now();
   const host = document.getElementById('view-limits');
-  host.replaceChildren(...activeProviders().map((id) => limitGroup(id, now)));
+  // Typing in the form would be lost to a redraw.
+  const active = document.activeElement;
+  if (active && active.closest && active.closest('.machine-form')) return;
+  const groups = activeProviders().map((id) => limitGroup(id, now));
+  if (providerFilter === 'all') groups.push(machinesGroup(now));
+  host.replaceChildren(...groups);
 }
 
 // ---------------------------------------------------------------- USAGE VIEW (TOKENS & COST)

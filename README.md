@@ -34,7 +34,15 @@ Install Token Meter on this Mac from https://github.com/Ryanv030/token-meter
      instead of editing anything.
 5. Do not read, copy or print any sign-in files or tokens (for example
    ~/.claude credentials or ~/.codex/auth.json). The app does not need them.
-6. Tell me what you changed, where the backups are, and remind me that the
+6. Ask me whether I also use Claude Code, Codex or Grok on other Linux or Mac
+   machines I reach over SSH. For each one I name, check that
+   `ssh -o BatchMode=yes <host> 'command -v node && node -v'` shows Node 18
+   or newer, and tell me if it does not rather than installing anything. Ask
+   me which users on it run those tools; if they are not the SSH user, check
+   `ssh <host> 'sudo -n -u <user> true'` works. Then tell me what to type
+   under Limits → Other machines in the app. Do not change anything on those
+   machines without asking me.
+7. Tell me what you changed, where the backups are, and remind me that the
    Claude limit appears after my next Claude Code message, and that Grok is
    set up from the "Sign in to Grok" button in the app.
 ```
@@ -50,8 +58,10 @@ and Grok (xAI):
 
 1. **How much of my subscription limit is used?** Account-wide, as reported by
    each provider.
-2. **How many tokens did I use on this Mac?** Exact counts from the Claude Code,
-   Codex, Antigravity and Grok CLI logs, per hour, per day and per model.
+2. **How many tokens did I use?** Exact counts from the Claude Code, Codex,
+   Antigravity and Grok CLI logs on this Mac and on any other machine you add
+   (see [Other machines](#other-machines)), per hour, per day, per week and per
+   model.
 3. **What would that have cost on the API?** Every request priced at the
    provider's pay-as-you-go list rate.
 
@@ -88,12 +98,88 @@ a limit passes 80% and again at 95%.
 | Grok tokens | Session usage files (`usage.json`) in `~/.grok/sessions`. | Grok CLI on this Mac. | Exact per turn, per model. |
 
 What it cannot see: token counts for the Claude, ChatGPT and Grok chat apps, or
-for Claude Code on another computer. None of the three subscriptions offers a
+for Claude Code on a computer you have not added under Other machines. None of the three subscriptions offers a
 way to ask for account-wide token totals (Codex's day total is the one
 exception). Those uses still count toward the limits shown. ChatGPT chat
 limits are not readable at all.
 
 Logs older than 30 days are not read.
+
+## Tokens per week and limit size
+
+Under every weekly (or longer) limit the app shows **tokens used so far this
+week**, counted from the logs between the window's start and its reset, with
+their API value. "All weeks" lists every week since tracking began, and the
+small chart shows tokens used per week. History is kept in
+`capacity-history.json`.
+
+It also shows the **full week's size**: tokens used ÷ share of the limit used,
+which is about how many tokens a full week holds at the way you use it. The
+newest week's size is compared with the median of the four before it. If both
+the token figure and its API dollar value fall 15% or more, the limit is
+flagged as down. If only one of them falls, it is more likely you used a
+different model or cached differently.
+
+Early resets (a Codex reset credit, or a reset a provider hands everyone) are
+detected when the share used drops by more than 3 points before the reset time,
+or the reset time jumps forward. Tokens used still count for the whole week,
+the week is marked as reset, and the size is taken from the stretch of the week
+with the most of the limit used, so a reset does not make the limit look
+bigger.
+
+How far to trust it:
+
+- Tokens are only counted on this Mac and the machines you add, while the
+  share used covers your whole account. Use in the chat apps, in cloud
+  sessions or on another computer is missing from the token total and makes
+  the size come out lower than it really is. Week-on-week
+  comparisons hold up as long as that outside use stays about the same.
+- The size needs at least 5% of the window used, and a drop is only flagged
+  from weeks with 10% or more. Shares come in whole percents, so at 10% used
+  the size can be off by up to 5%.
+- Model-scoped limits (Claude's Fable weekly, for example) count only that
+  model's tokens.
+- Tracking starts when you install this version. Past weeks cannot be filled
+  in, because their share used was never saved.
+
+
+## Other machines
+
+Claude Code, Codex and Grok running on another computer (a VPS, a Linux box)
+use the same subscription, so their tokens belong in the weekly totals. Under
+**Limits → Other machines**, add the name you would type after `ssh` (a
+Tailscale name works). Every 5 minutes this Mac then:
+
+1. runs `ssh <host>` with `BatchMode=yes`, so it must log in without a prompt
+   (an SSH key, or Tailscale SSH);
+2. sends a small script to `node -` there. It is built from this app's own log
+   readers (`src/remote-export.js` and the files it uses), so nothing is
+   installed except a cache in `~/.cache/token-meter`;
+3. gets back token counts per reply (model, time, counts) and nothing else: no
+   prompts, replies or file contents.
+
+What the other machine needs:
+
+- Linux or macOS with `sh` (Windows machines are not supported).
+- Node 18 or newer, for example `sudo apt install nodejs` on Ubuntu 24.04 or
+  newer. If it is not on the PATH of a non-interactive SSH session (nvm in
+  `~/.bashrc` is found automatically; fnm, volta, asdf and mise are not), give
+  its full path under "Path to node".
+- An SSH login that needs no typing. A port, user or key goes in a `Host`
+  entry in `~/.ssh/config`, and you add that entry's name. The first fetch may
+  ask your SSH agent (1Password, Secretive) to allow Token Meter to use the
+  key, and a host you have never connected to needs one `ssh <host>` in
+  Terminal first to accept its host key.
+
+ If Claude Code runs there as other users
+(service accounts, for example), list them under "Users to read". Each one is
+read with `sudo -n -H -u <user>`, which needs passwordless sudo for the SSH
+user. Those tokens then count everywhere in the app: this week's total, the
+full-week size, and the Tokens and Cost views. Removing a machine removes its
+tokens.
+
+To see exactly what a machine would send: `node src/remote-export.js --since 0`
+on that machine, from a copy of this repository.
 
 ## API cost
 
@@ -148,7 +234,9 @@ To remove it, delete the block. It does nothing once the data folder is gone.
   yourself rather than trusting a binary.
 
 Data folder: `~/Library/Application Support/Token Meter/`. `scan-cache.json`
-and `prices.json` can be deleted at any time.
+and `prices.json` can be deleted at any time. `capacity-history.json` is the
+week-by-week record of tokens used and limit size: deleting it starts the
+history over. `machines.json` lists the machines added under Other machines.
 
 ## Adding a provider
 
